@@ -2,13 +2,15 @@ use std::{
     env::{self, set_current_dir},
     ffi::CString,
     fs,
+    sync::Arc,
 };
 
 use nix::{
-    mount::{self, MsFlags},
-    sched::{CloneFlags, unshare},
-    sys::wait::waitpid,
-    unistd::{self, ForkResult::Parent, close, execve, fork, pipe, pivot_root, sethostname, write},
+    libc::SIGCHLD,
+    mount::{self, MntFlags, MsFlags},
+    sched::{CloneFlags, clone},
+    sys::{signal::Signal::SIGTERM, wait::waitpid},
+    unistd::{self, close, execve, pipe, pivot_root, sethostname, write},
 };
 
 // docker run <img> "/bin/bash"
@@ -24,101 +26,85 @@ fn run(args: &[CString]) {
     let flags = CloneFlags::CLONE_NEWNS
         | CloneFlags::CLONE_NEWNET
         | CloneFlags::CLONE_NEWPID
-        | CloneFlags::CLONE_NEWUTS;
+        | CloneFlags::CLONE_NEWUTS
+        | CloneFlags::CLONE_NEWUSER;
 
-    let (parent_rx, parent_tx) = pipe().unwrap(); // interprocess communication
-    let (child_rx, child_tx) = pipe().unwrap(); // interprocess communication
+    let (parent_rx, parent_tx) = pipe().unwrap();
+    let (child_rx, child_tx) = pipe().unwrap();
+    let parent_rx_ptr = Arc::new(parent_rx);
+    let child_tx_ptr = Arc::new(child_tx);
 
-    match unsafe { fork() } {
-        Ok(Parent { child }) => {
-            close(parent_rx).unwrap();
-            println!("2.0 Parent fork before pipe");
-            let mut buf: [u8; 1] = [0; 1];
-            unistd::read(child_rx, &mut buf[..]).unwrap();
-            println!("2. Parent fork reads pipe");
+    let mut process_stack: [u8; 1024 * 1024] = [0; 1024 * 1024];
 
-            if String::from_utf8_lossy(&buf).into_owned() == "1" {
-                println!("2.1 If case: Parent fork reads pipe and value is 1");
-                // pid/ gid config
-                let uid_file = format!("/proc/{}/uid_map", child);
-                let gid_file = format!("/proc/{}/gid_map", child);
-                let gid_lock = format!("/proc/{}/setgroups", child);
+    let cb = Box::new(move || {
+        let tx = child_tx_ptr.clone();
+        write(tx, "1".as_bytes()).unwrap();
 
-                fs::write(&uid_file, format!("0 {} 1", unistd::geteuid()))
-                    .expect("Failed to write");
+        let mut buf: [u8; 1] = [0; 1];
+        let rx_clone = parent_rx_ptr.clone();
+        unistd::read(rx_clone, &mut buf).unwrap();
+        if buf == "1".as_bytes() {
+            println!(
+                "Current uid: {} | gid: {}",
+                unistd::getuid(),
+                unistd::getgid()
+            );
 
-                fs::write(&gid_lock, "deny").unwrap(); // avoid getting/removing groups
-                fs::write(&gid_file, format!("0 {} 1", unistd::getgid())).expect("Failed to write");
+            let new_root = "/home/loop/p/contain_rs/cont_fs/";
+            let old_root = "/home/loop/p/contain_rs/cont_fs/old_root";
+            fs::create_dir_all(old_root).unwrap();
 
-                write(parent_tx, "1".as_bytes()).unwrap();
+            mount::mount(
+                Some(new_root),
+                new_root,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REC,
+                None::<&str>,
+            )
+            .unwrap();
 
-                waitpid(child, None).unwrap();
-            }
+            pivot_root(new_root, old_root).unwrap();
+
+            set_current_dir("/").unwrap();
+
+            mount::mount(
+                Some("/proc"),
+                "/proc",
+                Some("proc"),
+                MsFlags::empty(),
+                None::<&str>,
+            )
+            .unwrap();
+
+            sethostname("cloneCont").unwrap();
+
+            mount::umount2("/old_root", MntFlags::MNT_DETACH).unwrap();
+            fs::remove_dir_all("/old_root").unwrap();
+
+            let path = CString::new("/bin/sh").unwrap();
+            let args = [CString::new("sh").unwrap()];
+            let env = [CString::new("TERM=xterm").unwrap()];
+
+            execve(&path, &args, &env).unwrap();
         }
-        Ok(child) => {
-            close(child_rx).unwrap();
-            unshare(CloneFlags::CLONE_NEWUSER).unwrap();
-            unistd::write(child_tx, "1".as_bytes()).unwrap();
-            let mut buf: [u8; 1] = [0; 1];
-            unistd::read(parent_rx, &mut buf[..]).unwrap();
+        0
+    });
 
-            if String::from_utf8_lossy(&buf).into_owned() == "1" {
-                match unshare(flags) {
-                    Ok(_) => match unsafe { fork() } {
-                        Ok(Parent { child }) => {
-                            waitpid(child, None);
-                        }
-                        Ok(child) => {
-                            if String::from_utf8_lossy(&buf).into_owned() == "1" {
-                                let new_root = "/home/loop/p/contain_rs/cont_fs/";
-                                let old_root = "/home/loop/p/contain_rs/cont_fs/old_root";
+    let pid = unsafe { clone(cb, &mut process_stack, flags, Some(SIGCHLD as i32)).unwrap() };
 
-                                fs::create_dir_all(old_root).unwrap();
+    let mut buf: [u8; 1] = [0; 1];
+    unistd::read(child_rx, &mut buf).unwrap();
 
-                                let _ = mount::mount(
-                                    Some(new_root),
-                                    new_root,
-                                    None::<&str>,
-                                    MsFlags::MS_BIND | MsFlags::MS_REC,
-                                    None::<&str>,
-                                )
-                                .unwrap();
+    if buf == "1".as_bytes() {
+        let uid_ = format!("/proc/{}/uid_map", pid);
+        let gid_ = format!("/proc/{}/gid_map", pid);
+        let gid_lock = format!("/proc/{}/setgroups", pid);
 
-                                pivot_root(new_root, old_root).unwrap();
-                                set_current_dir("/").unwrap();
+        fs::write(&uid_, format!("0 {} 1", unistd::getuid())).unwrap();
+        fs::write(gid_lock, "deny").unwrap();
+        fs::write(&gid_, format!("0 {} 1", unistd::getgid())).unwrap();
 
-                                let _ = mount::mount(
-                                    Some("/proc"),
-                                    "/proc",
-                                    Some("proc"),
-                                    MsFlags::empty(),
-                                    None::<&str>,
-                                )
-                                .unwrap();
-
-                                sethostname("mycont").unwrap();
-
-                                mount::umount2("/old_root", mount::MntFlags::MNT_DETACH).unwrap();
-                                fs::remove_dir_all("/old_root").unwrap();
-
-                                let path = CString::new("/bin/sh").unwrap();
-                                let args = [CString::new("sh").unwrap()];
-                                let env = [CString::new("TERM=xterm").unwrap()];
-                                let _ = execve(&path, &args, &env);
-                            }
-                        }
-                        Err(_) => {
-                            eprintln!("Failed to inner fork");
-                        }
-                    },
-                    Err(_) => {
-                        eprintln!("Failed to unshare");
-                    }
-                }
-            }
-        }
-        Err(_) => {
-            eprintln!("Failed to fork");
-        }
+        write(parent_tx, "1".as_bytes()).unwrap();
+        waitpid(pid, None).unwrap();
     }
 }
