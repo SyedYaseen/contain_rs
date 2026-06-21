@@ -4,4 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+cgroups-rs = "0.5.0"
 nix = {version="0.31.3", features=["sched", "hostname", "mount", "fs", "user", "resource"]}
+
+# Adding cgroups-rs v0.5.0 to dependencies
+#        Features:
+#        - oci
+#        - oci-spec
+#        - serde
