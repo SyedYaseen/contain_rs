@@ -1,2 +1,5 @@
 /target
 /cont_fs
+/empty_fs
+alpine-rootfs.tar
+.env

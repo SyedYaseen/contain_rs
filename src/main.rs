@@ -1,38 +1,46 @@
+use nix::{
+    libc::SIGCHLD,
+    mount::{self, MntFlags, MsFlags},
+    sched::{CloneFlags, clone},
+    sys::wait::waitpid,
+    unistd::{self, AccessFlags, Pid, access, execve, pipe, pivot_root, sethostname, write},
+};
 use std::{
     env::{self, set_current_dir},
     ffi::CString,
     fs::{self, read_to_string},
     os::unix::process::CommandExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process,
     sync::Arc,
 };
-
-use cgroups_rs::{
-    CgroupPid,
-    fs::{cgroup, cgroup_builder, hierarchies},
-};
-use nix::{
-    fcntl::{OFlag, open},
-    libc::SIGCHLD,
-    mount::{self, MntFlags, MsFlags},
-    sched::{CloneFlags, clone},
-    sys::{signal::Signal::SIGTERM, stat::Mode, wait::waitpid},
-    unistd::{
-        self, AccessFlags, Pid, access, close, execve, fchdir, pipe, pivot_root, sethostname, write,
-    },
-};
+use uuid::Uuid;
 
 // docker run <img> "/bin/bash"
 
 const _RE_EXEC: &str = "_CONTAINER_RE_EXEC";
+const _NEW_ROOT: &str = "/tmp/cont_fs/";
+const _OLD_ROOT: &str = "/tmp/cont_fs/old_root";
+const _REL_OLD_ROOT: &str = "/old_root";
+
 fn main() {
     println!("Starting contain_rs");
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = env::args().skip(1).collect();
     let cargs: Vec<CString> = args.into_iter().map(|a| CString::new(a).unwrap()).collect();
 
     let cg_root = ensure_delegated_cgroup();
-    run(&cargs[1..], cg_root);
+    let container_id = Uuid::new_v4().to_string();
+    run(&cargs, &cg_root, &container_id);
+    cgroup_cleanup(&cg_root, &container_id);
+}
+
+fn cgroup_cleanup(cg_root: &PathBuf, container_id: &str) {
+    let cg_path = &cg_root.join(container_id);
+    let cg_path = cg_path.to_str().unwrap();
+    println!("cg_path: {}", cg_path);
+
+    _ = fs::remove_dir_all(cg_path)
+        .inspect_err(|e| eprintln!("Failed to remove cgroup directory: {}", e));
 }
 
 fn ensure_delegated_cgroup() -> PathBuf {
@@ -76,7 +84,7 @@ fn get_delegated_root() -> Option<PathBuf> {
         .map(|p| p.to_path_buf())
 }
 
-fn run(args: &[CString], cg_root: PathBuf) {
+fn run(args: &[CString], cg_root: &PathBuf, container_id: &str) {
     let flags = CloneFlags::CLONE_NEWNS
         | CloneFlags::CLONE_NEWNET
         | CloneFlags::CLONE_NEWPID
@@ -98,15 +106,10 @@ fn run(args: &[CString], cg_root: PathBuf) {
         let rx_clone = parent_rx_ptr.clone();
         unistd::read(rx_clone, &mut buf).unwrap();
         if buf == "1".as_bytes() {
-            println!(
-                "Current uid: {} | gid: {}",
-                unistd::getuid(),
-                unistd::getgid()
-            );
-
-            let new_root = "/tmp/cont_fs/";
-            let old_root = "/tmp/cont_fs/old_root";
-            fs::create_dir_all(old_root).unwrap();
+            if let Err(e) = fs::create_dir_all(_OLD_ROOT) {
+                eprintln!("Failed to create {} dir. Err: {:#?}", _OLD_ROOT, e);
+                return 1;
+            }
 
             /*
              Before mount propagation is made private:
@@ -133,47 +136,58 @@ fn run(args: &[CString], cg_root: PathBuf) {
              MS_REC is used so the private setting applies recursively to mounts
              underneath the root mount.
             */
-            mount::mount(
+            if let Err(e) = mount::mount(
                 None::<&str>,
                 "/",
                 None::<&str>,
                 MsFlags::MS_PRIVATE | MsFlags::MS_REC,
                 None::<&str>,
-            )
-            .unwrap();
+            ) {
+                eprintln!("Failed to mount '/'. Err: {:#?}", e);
+                return 1;
+            }
 
-            mount::mount(
-                Some(new_root),
-                new_root,
+            if let Err(e) = mount::mount(
+                Some(_NEW_ROOT),
+                _NEW_ROOT,
                 None::<&str>,
                 MsFlags::MS_BIND | MsFlags::MS_REC,
                 None::<&str>,
-            )
-            .unwrap();
+            ) {
+                eprintln!("Failed to mount '/'. Err: {:#?}", e);
+                return 1;
+            }
 
-            pivot_root(new_root, old_root).unwrap();
+            if let Err(e) = pivot_root(_NEW_ROOT, _OLD_ROOT) {
+                eprintln!("Failed to pivot root. Err: {:#?}", e);
+                return 1;
+            }
+
             set_current_dir("/").unwrap();
 
-            mount::mount(
+            if let Err(e) = mount::mount(
                 Some("/proc"),
                 "/proc",
                 Some("proc"),
                 MsFlags::empty(),
                 None::<&str>,
-            )
-            .unwrap();
+            ) {
+                eprintln!("Failed to mount '/proc'. Err: {:#?}", e);
+                return 1;
+            }
 
             sethostname("cloneCont").unwrap();
 
-            mount::umount2("/old_root", MntFlags::MNT_DETACH).unwrap();
+            mount::umount2(_REL_OLD_ROOT, MntFlags::MNT_DETACH).unwrap();
 
-            fs::remove_dir_all("/old_root").unwrap();
+            fs::remove_dir_all(_REL_OLD_ROOT).unwrap();
 
-            let path = CString::new("/bin/sh").unwrap();
-            let args = [CString::new("sh").unwrap()];
             let env = [CString::new("TERM=xterm").unwrap()];
+            println!("{:?} {:?} {:?}", &args, &args[0], &args[1..]);
+            let Err(e) = execve(&args[0], &args[1..], &env);
 
-            execve(&path, &args, &env).unwrap();
+            eprintln!("execve failed {}", e);
+            return 0;
         }
         0
     });
@@ -194,15 +208,15 @@ fn run(args: &[CString], cg_root: PathBuf) {
         fs::write(&gid_, format!("0 {} 1", unistd::getgid())).unwrap();
 
         //Cgroup setup
-        setup_cgroup(pid, cg_root);
+        setup_cgroup(pid, cg_root, container_id);
 
         write(parent_tx, "1".as_bytes()).unwrap();
         waitpid(pid, None).unwrap();
     }
 }
 
-fn setup_cgroup(pid: Pid, cg_root: PathBuf) {
-    let cg_path = &cg_root.join("my_cont");
+fn setup_cgroup(pid: Pid, cg_root: &PathBuf, container_id: &str) {
+    let cg_path = &cg_root.join(container_id);
     let cg_path = cg_path.to_str().unwrap();
 
     fs::create_dir_all(&cg_path).unwrap();
