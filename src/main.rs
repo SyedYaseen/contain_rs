@@ -1,3 +1,4 @@
+use clap::Parser;
 use nix::{
     libc::SIGCHLD,
     mount::{self, MntFlags, MsFlags},
@@ -16,30 +17,53 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct Args {
+    #[arg(short, long)]
+    rootfs: String,
+
+    #[arg(short, long)]
+    memory: u32,
+
+    #[arg(short, long)]
+    cpu: u32,
+
+    #[arg(short, long)]
+    pids: u16,
+
+    #[arg(short = 'H', long)]
+    hostname: String,
+
+    #[arg(trailing_var_arg = true)]
+    cmd: Vec<String>,
+}
 // docker run <img> "/bin/bash"
 
 const _RE_EXEC: &str = "_CONTAINER_RE_EXEC";
-const _NEW_ROOT: &str = "/tmp/cont_fs/";
-const _OLD_ROOT: &str = "/tmp/cont_fs/old_root";
-const _REL_OLD_ROOT: &str = "/old_root";
+const _REL_OLD_ROOT: &str = "old_root";
+const _ABS_OLD_ROOT: &str = "/old_root";
 
 fn main() {
     println!("Starting contain_rs");
-    let args: Vec<String> = env::args().skip(1).collect();
-    let cargs: Vec<CString> = args.into_iter().map(|a| CString::new(a).unwrap()).collect();
+    let args = Args::parse();
+
+    println!("cmd {:#?}", args);
+
+    // let args: Vec<String> = env::args().skip(1).collect();
+    // let cargs: Vec<CString> = args.into_iter().map(|a| CString::new(a).unwrap()).collect();
 
     let cg_root = ensure_delegated_cgroup();
     let container_id = Uuid::new_v4().to_string();
-    run(&cargs, &cg_root, &container_id);
+    run(&args, &cg_root, &container_id);
     cgroup_cleanup(&cg_root, &container_id);
 }
 
 fn cgroup_cleanup(cg_root: &PathBuf, container_id: &str) {
     let cg_path = &cg_root.join(container_id);
     let cg_path = cg_path.to_str().unwrap();
-    println!("cg_path: {}", cg_path);
 
-    _ = fs::remove_dir_all(cg_path)
+    _ = fs::remove_dir(cg_path)
         .inspect_err(|e| eprintln!("Failed to remove cgroup directory: {}", e));
 }
 
@@ -84,7 +108,10 @@ fn get_delegated_root() -> Option<PathBuf> {
         .map(|p| p.to_path_buf())
 }
 
-fn run(args: &[CString], cg_root: &PathBuf, container_id: &str) {
+fn run(args: &Args, cg_root: &PathBuf, container_id: &str) {
+    let new_root = PathBuf::from(&args.rootfs);
+    let old_root = new_root.join(_REL_OLD_ROOT);
+
     let flags = CloneFlags::CLONE_NEWNS
         | CloneFlags::CLONE_NEWNET
         | CloneFlags::CLONE_NEWPID
@@ -106,8 +133,8 @@ fn run(args: &[CString], cg_root: &PathBuf, container_id: &str) {
         let rx_clone = parent_rx_ptr.clone();
         unistd::read(rx_clone, &mut buf).unwrap();
         if buf == "1".as_bytes() {
-            if let Err(e) = fs::create_dir_all(_OLD_ROOT) {
-                eprintln!("Failed to create {} dir. Err: {:#?}", _OLD_ROOT, e);
+            if let Err(e) = fs::create_dir_all(&old_root) {
+                eprintln!("Failed to create {:?} dir. Err: {:#?}", old_root, e);
                 return 1;
             }
 
@@ -148,8 +175,8 @@ fn run(args: &[CString], cg_root: &PathBuf, container_id: &str) {
             }
 
             if let Err(e) = mount::mount(
-                Some(_NEW_ROOT),
-                _NEW_ROOT,
+                Some(&new_root),
+                &new_root,
                 None::<&str>,
                 MsFlags::MS_BIND | MsFlags::MS_REC,
                 None::<&str>,
@@ -158,7 +185,7 @@ fn run(args: &[CString], cg_root: &PathBuf, container_id: &str) {
                 return 1;
             }
 
-            if let Err(e) = pivot_root(_NEW_ROOT, _OLD_ROOT) {
+            if let Err(e) = pivot_root(&new_root, &old_root) {
                 eprintln!("Failed to pivot root. Err: {:#?}", e);
                 return 1;
             }
@@ -176,15 +203,21 @@ fn run(args: &[CString], cg_root: &PathBuf, container_id: &str) {
                 return 1;
             }
 
-            sethostname("cloneCont").unwrap();
+            sethostname(&args.hostname).unwrap();
 
-            mount::umount2(_REL_OLD_ROOT, MntFlags::MNT_DETACH).unwrap();
+            mount::umount2(_ABS_OLD_ROOT, MntFlags::MNT_DETACH).unwrap();
 
-            fs::remove_dir_all(_REL_OLD_ROOT).unwrap();
+            fs::remove_dir_all(_ABS_OLD_ROOT).unwrap();
 
             let env = [CString::new("TERM=xterm").unwrap()];
-            println!("{:?} {:?} {:?}", &args, &args[0], &args[1..]);
-            let Err(e) = execve(&args[0], &args[1..], &env);
+
+            let cmd_: Vec<CString> = args
+                .cmd
+                .iter()
+                .map(|a| CString::new(a.as_str()).unwrap())
+                .collect();
+
+            let Err(e) = execve(&cmd_[0], &cmd_[1..], &env);
 
             eprintln!("execve failed {}", e);
             return 0;
@@ -208,20 +241,30 @@ fn run(args: &[CString], cg_root: &PathBuf, container_id: &str) {
         fs::write(&gid_, format!("0 {} 1", unistd::getgid())).unwrap();
 
         //Cgroup setup
-        setup_cgroup(pid, cg_root, container_id);
+        setup_cgroup(pid, cg_root, container_id, args);
 
         write(parent_tx, "1".as_bytes()).unwrap();
         waitpid(pid, None).unwrap();
     }
 }
 
-fn setup_cgroup(pid: Pid, cg_root: &PathBuf, container_id: &str) {
+fn setup_cgroup(pid: Pid, cg_root: &PathBuf, container_id: &str, args: &Args) {
     let cg_path = &cg_root.join(container_id);
     let cg_path = cg_path.to_str().unwrap();
 
     fs::create_dir_all(&cg_path).unwrap();
-    fs::write(format!("{}/memory.max", cg_path), "536870912").unwrap();
-    fs::write(format!("{}/cpu.max", cg_path), "50000 1000000").unwrap();
-    fs::write(format!("{}/pids.max", cg_path), "32").unwrap();
+    fs::write(
+        format!("{}/memory.max", cg_path),
+        (args.memory * 1024 * 1024).to_string(),
+    )
+    .unwrap();
+    let cpu_period_us: u32 = 100_000;
+    let cpu_quota_us = cpu_period_us * args.cpu / 100;
+    fs::write(
+        format!("{}/cpu.max", cg_path),
+        format!("{} {}", cpu_quota_us, cpu_period_us),
+    )
+    .unwrap();
+    fs::write(format!("{}/pids.max", cg_path), args.pids.to_string()).unwrap();
     fs::write(format!("{}/cgroup.procs", cg_path), pid.to_string()).unwrap();
 }
